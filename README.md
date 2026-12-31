@@ -1,0 +1,116 @@
+# txco-deploy
+
+Deploy a [Thanks, Computer](https://www.thanks.computer) workspace from GitHub
+Actions.
+
+The action installs a pinned `txco`, lints the workspace, checks each Web ABI
+build on a throwaway chassis, runs `txco apply`, and then fetches the site to
+see it answer. It wraps the CLI and adds nothing to it: what it does is what
+`txco apply` does from a laptop.
+
+Your own steps come first: check out the repository and build the site. The
+action does not install Node or run your build.
+
+```yaml
+name: deploy
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# One deploy at a time, and of those waiting only the newest.
+concurrency:
+  group: deploy-${{ github.ref }}
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: www/package.json
+          cache: pnpm
+          cache-dependency-path: www/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile && pnpm build
+        working-directory: www
+
+      - uses: LoremLabs/txco-deploy@v0
+        with:
+          tenant: my-tenant
+          target: cloud
+          web-check: www
+          url: https://www.example.com/
+          key: ${{ secrets.TXCO_CI_KEY }}
+          meta: ${{ secrets.TXCO_CI_META }}
+```
+
+## The key
+
+The action signs as a CI actor: a member of the tenant that holds
+`opstack:*:read`, `opstack:*:update` and `opstack:*:activate`. Each of the
+three is needed, and together they are the least a deploy can have. They do not
+reach the tenant's secrets, hostnames or KV. They do reach its traces.
+
+An operator makes the actor:
+
+```sh
+txco auth invite --tenant my-tenant --label "ci: my-repo" \
+  --caps "opstack:*:read,opstack:*:update,opstack:*:activate"
+TXCO_HOME=/tmp/ci-key txco auth accept --token <token> --new-key --name ci \
+  --url https://admin.thanks.computer
+```
+
+Then two secrets in the repository: `TXCO_CI_KEY` is the file
+`/tmp/ci-key/keys/ci.ed25519`, and `TXCO_CI_META` is the `.meta.json` beside
+it. Delete the local copies afterwards.
+
+The key does not expire. Revoke the actor (`txco auth revoke-actor`) when the
+repository stops deploying.
+
+## What a failure leaves
+
+| What failed | What is live afterwards |
+|---|---|
+| Your build, the lint, or the web check | The version that was live. Nothing was sent |
+| The upload or the validation | The version that was live. A draft is left on the chassis |
+| The activation was refused: the chassis's active version moved while this ran | Whatever the other deploy activated. Run the newest commit's workflow again |
+| The site did not answer afterwards | The new version. The step fails so that somebody looks |
+
+## What deploy order is and is not promised
+
+The `concurrency` group above lets one deploy of a branch run at a time, and
+keeps only the newest of those waiting. With it, an older commit does not
+replace a newer one.
+
+It does not cover everything:
+
+- A workflow without the group has only `txco apply`'s own check, which refuses
+  when another deploy lands while it is running, and not before it starts.
+- A deploy from a laptop, a rollback, or an edit in the admin are not ordered
+  against a workflow run at all. The last to activate wins.
+- A run refused for this reason is not retried. Run it again.
+
+## Inputs
+
+| Input | Default | |
+|---|---|---|
+| `tenant` | | The tenant to deploy to |
+| `key`, `meta` | | The CI actor's key and its `.meta.json`, from secrets |
+| `target` | | A target name from `txco.yaml`. Empty uses `chassis` |
+| `chassis` | `https://admin.thanks.computer` | The chassis admin URL |
+| `working-directory` | `.` | Where `txco.yaml` is |
+| `web-check` | | Web ABI builds to check, space-separated |
+| `lint` | `true` | Run `txco lint` first |
+| `url` | | An address to fetch after the deploy |
+| `txco-version` | `0.2.87` | The release to install |
+| `txco-sha256` | | Pin the release archive to a SHA-256 |
+
+## Outputs
+
+`result` (what `txco apply --json` printed, as an array), `deployed`,
+`unchanged` and `refused` (stack names, space-separated), and `url` (the
+address that was checked).

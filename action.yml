@@ -1,0 +1,117 @@
+name: Deploy to Thanks, Computer
+description: >-
+  Check a TxCo workspace and deploy it from GitHub Actions: install a pinned
+  txco, lint, check each Web ABI build, apply, and see the site answer.
+
+inputs:
+  tenant:
+    description: The tenant to deploy to.
+    required: true
+  key:
+    description: >-
+      The CI actor's private key, from a secret. The actor needs
+      opstack:*:read, opstack:*:update and opstack:*:activate, and nothing else.
+    required: true
+  meta:
+    description: That key's .meta.json, from a secret (actor id, key id, chassis URL).
+    required: true
+  target:
+    description: >-
+      A target name from the workspace's txco.yaml. Empty uses `chassis`.
+    default: ""
+  chassis:
+    description: The chassis admin URL, used when `target` is empty.
+    default: https://admin.thanks.computer
+  working-directory:
+    description: The workspace root, where txco.yaml is.
+    default: "."
+  web-check:
+    description: >-
+      Web ABI builds to check before anything is sent, space-separated: a build
+      directory or its parent, as `txco web check` takes (for example `www`).
+    default: ""
+  lint:
+    description: Run `txco lint` before deploying.
+    default: "true"
+  url:
+    description: >-
+      An address to fetch once the deploy is done. The step fails if it does
+      not answer. Empty uses the address the chassis reports, when it reports one.
+    default: ""
+  txco-version:
+    description: The txco release to install, without the leading v.
+    default: "0.2.87"
+  txco-sha256:
+    description: >-
+      Pin the release archive for this runner to a SHA-256. Empty checks it
+      against the release's own checksums.txt.
+    default: ""
+
+outputs:
+  result:
+    description: What `txco apply --json` printed, an array with one entry for each stack.
+    value: ${{ steps.deploy.outputs.result }}
+  deployed:
+    description: The stacks that got a new active version, space-separated.
+    value: ${{ steps.deploy.outputs.deployed }}
+  unchanged:
+    description: The stacks already at this content, space-separated.
+    value: ${{ steps.deploy.outputs.unchanged }}
+  refused:
+    description: >-
+      The stacks not deployed because the chassis's active version moved,
+      space-separated. Needs a txco that reports it; older ones leave this empty
+      and the step fails with the reason in its log.
+    value: ${{ steps.deploy.outputs.refused }}
+  url:
+    description: The address checked after the deploy, if any.
+    value: ${{ steps.live.outputs.url }}
+
+runs:
+  using: composite
+  steps:
+    - name: install txco
+      shell: bash
+      env:
+        TXCO_VERSION: ${{ inputs.txco-version }}
+        TXCO_SHA256: ${{ inputs.txco-sha256 }}
+      run: '"$GITHUB_ACTION_PATH/scripts/install.sh"'
+
+    - name: key
+      shell: bash
+      env:
+        TXCO_CI_KEY: ${{ inputs.key }}
+        TXCO_CI_META: ${{ inputs.meta }}
+      run: '"$GITHUB_ACTION_PATH/scripts/key.sh"'
+
+    - name: check
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        LINT: ${{ inputs.lint }}
+        WEB_CHECK: ${{ inputs.web-check }}
+      run: '"$GITHUB_ACTION_PATH/scripts/check.sh"'
+
+    - name: deploy
+      id: deploy
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        TXCO_HOME: ${{ runner.temp }}/txco-deploy
+        TENANT: ${{ inputs.tenant }}
+        TARGET: ${{ inputs.target }}
+        CHASSIS: ${{ inputs.chassis }}
+      run: '"$GITHUB_ACTION_PATH/scripts/deploy.sh"'
+
+    - name: forget the key
+      if: always()
+      shell: bash
+      run: rm -rf "$RUNNER_TEMP/txco-deploy"
+
+    - name: live
+      id: live
+      shell: bash
+      env:
+        URL: ${{ inputs.url }}
+        REPORTED: ${{ steps.deploy.outputs.url }}
+      run: '"$GITHUB_ACTION_PATH/scripts/live.sh"'
