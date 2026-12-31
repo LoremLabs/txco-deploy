@@ -38,6 +38,14 @@ inputs:
       An address to fetch once the deploy is done. The step fails if it does
       not answer. Empty uses the address the chassis reports, when it reports one.
     default: ""
+  url-file:
+    description: >-
+      A file of this build that `url` serves, relative to `working-directory`
+      (for example `www/txco-web/public/index.html` for `/`). The step then
+      waits until the site answers with exactly this file, which is how it
+      knows the new version is the one being served. Without it, any answer
+      counts, and an older version answers too.
+    default: ""
   txco-version:
     description: The txco release to install, without the leading v.
     default: "0.2.87"
@@ -111,7 +119,9 @@ runs:
     - name: live
       id: live
       shell: bash
+      working-directory: ${{ inputs.working-directory }}
       env:
         URL: ${{ inputs.url }}
+        URL_FILE: ${{ inputs.url-file }}
         REPORTED: ${{ steps.deploy.outputs.url }}
       run: '"$GITHUB_ACTION_PATH/scripts/live.sh"'

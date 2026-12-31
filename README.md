@@ -44,6 +44,7 @@ jobs:
           target: cloud
           web-check: www
           url: https://www.example.com/
+          url-file: www/txco-web/public/index.html
           key: ${{ secrets.TXCO_CI_KEY }}
           meta: ${{ secrets.TXCO_CI_META }}
 ```
@@ -78,7 +79,16 @@ repository stops deploying.
 | Your build, the lint, or the web check | The version that was live. Nothing was sent |
 | The upload or the validation | The version that was live. A draft is left on the chassis |
 | The activation was refused: the chassis's active version moved while this ran | Whatever the other deploy activated. Run the newest commit's workflow again |
-| The site did not answer afterwards | The new version. The step fails so that somebody looks |
+| The site did not answer with the new build afterwards | The new version is active on the chassis. The step fails so that somebody looks |
+
+## When a deploy is live
+
+`txco apply` returns when the chassis has activated the new version. The nodes
+that serve the site pick it up some seconds later, and until then they answer
+with the old one. So give the action `url` and `url-file`: it fetches the
+address until it gets exactly that file of this build, three times in a row.
+
+Without `url-file` any answer counts, and that only shows the site is up.
 
 ## What deploy order is and is not promised
 
@@ -106,6 +116,7 @@ It does not cover everything:
 | `web-check` | | Web ABI builds to check, space-separated |
 | `lint` | `true` | Run `txco lint` first |
 | `url` | | An address to fetch after the deploy |
+| `url-file` | | A file of this build that `url` serves. The step waits until the site answers with exactly this file |
 | `txco-version` | `0.2.87` | The release to install |
 | `txco-sha256` | | Pin the release archive to a SHA-256 |
 
