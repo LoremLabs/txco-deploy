@@ -231,6 +231,12 @@ jobs:
           cd "$RUNNER_TEMP/site"
           [ -f txco-web/txco-web.json ] || stop failed "no build arrived" "The build job handed over no Web ABI directory."
           [ -z "$(find . -type l -print -quit)" ] || stop failed "the build holds a link" "The build holds a symbolic link, which is not deployed."
+          # Only txcl. An operation written in JavaScript is compiled where it
+          # is uploaded, which is here, beside the key: its imports can name
+          # any file on this machine, and the file's text ends up in the
+          # operation. So none is compiled in this job.
+          [ -z "$(find txco-web/ops -type f ! -name '*.txcl' -print -quit 2>/dev/null)" ] ||
+            stop failed "the build's ops hold a file that is not txcl" "The build's ops/ directory holds a file that is not a .txcl operation. An operation written in JavaScript is not deployed by this workflow yet."
 
           # A key made here, after the build, in a job that ran none of the
           # project's code. It lives for this one upload.
