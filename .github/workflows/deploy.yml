@@ -123,7 +123,7 @@ jobs:
             "$pm" run build
           fi
           if [ ! -f "$OUTPUT/txco-web.json" ]; then
-            echo "::error::The build wrote no Web ABI directory at $OUTPUT. A SvelteKit app needs @txco/svelte-adapter-thankscomputer as its adapter, with out: '$OUTPUT'."
+            echo "::error::The build wrote no Web ABI directory at $OUTPUT. The project needs the @txco package for its framework (SvelteKit, Astro, Nuxt, React Router or plain Vite), and a build script that writes $OUTPUT. See https://github.com/LoremLabs/txco-deploy#what-the-project-needs"
             exit 1
           fi
       - name: Install txco

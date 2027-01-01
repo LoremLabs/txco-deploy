@@ -158,3 +158,20 @@ by its commit.
 
 Inputs, all optional: `working-directory`, `build`, `output` (`txco-web`),
 `node-version`.
+
+### What the project needs
+
+A build script that writes a [Web ABI](https://www.thanks.computer/docs/advanced/web-abi)
+directory, `txco-web/` by default. One package per framework writes it:
+
+| Framework | Package | The build script |
+|---|---|---|
+| SvelteKit | `@txco/svelte-adapter-thankscomputer` | `vite build` |
+| Astro 5 to 7 | `@txco/astro` | `astro build` |
+| Nuxt 4, Analog 2, SolidStart (Nitro 2) | `@txco/nitro-preset` | `nuxt generate`, not `nuxt build` |
+| React Router 7 and 8, framework mode | `@txco/react-router` | `react-router build`, with `ssr: false` |
+| Plain Vite 6 to 8 (React, Vue, Solid, Preact, vanilla) | `@txco/vite-plugin` | `vite build` |
+
+Each package's README says how to set it up. The site must be static after
+the build: no chassis runs a framework's server code, and the `build` job
+refuses a build that has a server entry.
