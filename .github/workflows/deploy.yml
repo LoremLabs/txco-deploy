@@ -1,0 +1,322 @@
+# Deploys a Web ABI build to Thanks, Computer, from the repository that calls
+# this workflow. No secret is stored anywhere: each job that needs to be
+# believed asks GitHub for a token that says which repository, branch and
+# workflow it is, and the console checks it.
+#
+# Three jobs, split so that the project's own code never runs where an
+# identity or a key is:
+#
+#   announce   can ask for a token    runs no project code
+#   build      cannot                 runs the project's code
+#   deploy     can                    runs no project code
+#
+# This file fetches no code of ours when it runs, and names every action by
+# its commit. The console admits a job only when this file was read at a
+# commit it lists, so everything that can act for a project is in this one
+# file at that one commit.
+#
+# Called as:
+#
+#   permissions:
+#     contents: read
+#     id-token: write
+#   jobs:
+#     deploy:
+#       uses: LoremLabs/txco-deploy/.github/workflows/deploy.yml@v1
+name: deploy
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: The directory of the app, from the repository's root
+        type: string
+        default: "."
+      build:
+        description: The build command. Empty runs the package manager's build script
+        type: string
+        default: ""
+      output:
+        description: The Web ABI directory the build writes, from the working directory
+        type: string
+        default: txco-web
+      node-version:
+        description: The Node.js version to build with
+        type: string
+        default: "22"
+
+env:
+  CONSOLE: https://console.thanks.computer
+  CONSOLE_AUDIENCE: https%3A%2F%2Fconsole.thanks.computer
+  CHASSIS: https://admin.thanks.computer
+  TXCO_VERSION: 0.2.89
+  TXCO_SHA256: fb4a9d6713a24af4dd3bcad5b2fd936dfb7e3363c90dfab3da2c67524aa68feb
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  announce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+    steps:
+      - name: Tell the console this run has started
+        run: |
+          set -euo pipefail
+          answer="$RUNNER_TEMP/answer.json"
+          for try in 1 2 3; do
+            token="$(curl -fsS --retry 3 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$CONSOLE_AUDIENCE" | jq -r .value)"
+            echo "::add-mask::$token"
+            code="$(curl -sS -o "$answer" -w '%{http_code}' --max-time 30 -X POST \
+              -H "X-Auth-Token: $token" -H 'content-type: application/json' -d '{}' \
+              "$CONSOLE/run/announce" || true)"
+            if [ "$code" = 409 ] && [ "$(jq -r '.error // ""' "$answer" 2>/dev/null)" = retry ]; then
+              sleep 2
+              continue
+            fi
+            break
+          done
+          if [ "$code" != 200 ]; then
+            why="$(jq -r '"\(.error): \(.message)"' "$answer" 2>/dev/null || true)"
+            echo "::error::The console did not accept this run. ${why:-It answered $code.}"
+            exit 1
+          fi
+          echo "The console recorded run $(jq -r .run "$answer") as $(jq -r .state "$answer")."
+
+  build:
+    needs: announce
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.node-version }}
+      - name: Install and build
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          BUILD: ${{ inputs.build }}
+          OUTPUT: ${{ inputs.output }}
+        run: |
+          set -euo pipefail
+          pm=""
+          if [ -f pnpm-lock.yaml ]; then
+            pm=pnpm; corepack enable; pnpm install --frozen-lockfile
+          elif [ -f yarn.lock ]; then
+            pm=yarn; corepack enable; yarn install --immutable
+          elif [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ]; then
+            pm=npm; npm ci
+          elif [ -f package.json ]; then
+            pm=npm; npm install
+          fi
+          if [ -n "$BUILD" ]; then
+            bash -c "$BUILD"
+          elif [ -n "$pm" ]; then
+            "$pm" run build
+          fi
+          if [ ! -f "$OUTPUT/txco-web.json" ]; then
+            echo "::error::The build wrote no Web ABI directory at $OUTPUT. A SvelteKit app needs @txco/svelte-adapter-thankscomputer as its adapter, with out: '$OUTPUT'."
+            exit 1
+          fi
+      - name: Install txco
+        run: |
+          set -euo pipefail
+          file="txco_${TXCO_VERSION}_linux_amd64.tar.gz"
+          dir="$RUNNER_TEMP/txco-bin"
+          mkdir -p "$dir" && cd "$dir"
+          curl -fsSL --retry 3 -o "$file" "https://github.com/LoremLabs/thanks-computer/releases/download/v$TXCO_VERSION/$file"
+          echo "$TXCO_SHA256  $file" | sha256sum -c -
+          tar -xzf "$file" txco && rm -f "$file"
+          echo "$dir" >> "$GITHUB_PATH"
+      - name: Check the build
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          OUTPUT: ${{ inputs.output }}
+        run: txco web check "$OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: txco-web
+          path: ${{ inputs.working-directory }}/${{ inputs.output }}
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
+  deploy:
+    needs: [announce, build]
+    if: ${{ always() && needs.announce.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      id-token: write
+    # One deploy of a branch at a time, and of those waiting only the newest.
+    # It is here, not in the caller's file, so an edit there cannot remove it.
+    concurrency:
+      group: txco-deploy-${{ github.repository_id }}-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - name: Tell the console the build failed
+        if: ${{ needs.build.result != 'success' }}
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+        run: |
+          set -euo pipefail
+          token="$(curl -fsS --retry 3 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$CONSOLE_AUDIENCE" | jq -r .value)"
+          echo "::add-mask::$token"
+          curl -sS -o /dev/null --max-time 30 -X POST -H "X-Auth-Token: $token" \
+            -H 'content-type: application/json' \
+            -d "$(jq -nc --arg r "the build job ended as $BUILD_RESULT" '{state: "failed", reason: $r}')" \
+            "$CONSOLE/run/result" || true
+          echo "::error::The build did not pass, so nothing was deployed. The version that was live is still live."
+          exit 1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: txco-web
+          path: ${{ runner.temp }}/site/txco-web
+      - name: Install txco
+        run: |
+          set -euo pipefail
+          file="txco_${TXCO_VERSION}_linux_amd64.tar.gz"
+          dir="$RUNNER_TEMP/txco-bin"
+          mkdir -p "$dir" && cd "$dir"
+          curl -fsSL --retry 3 -o "$file" "https://github.com/LoremLabs/thanks-computer/releases/download/v$TXCO_VERSION/$file"
+          echo "$TXCO_SHA256  $file" | sha256sum -c -
+          tar -xzf "$file" txco && rm -f "$file"
+          echo "$dir" >> "$GITHUB_PATH"
+      - name: Deploy
+        run: |
+          set -euo pipefail
+          answer="$RUNNER_TEMP/answer.json"
+          export TXCO_HOME="$RUNNER_TEMP/txco-home"
+          trap 'rm -rf "$TXCO_HOME" "$answer"' EXIT
+
+          # ask <route> <json>: one call to the console, with a token GitHub
+          # signs for this job a moment before. The answer is in $answer and
+          # the status in $code.
+          ask() {
+            local token
+            for try in 1 2 3; do
+              token="$(curl -fsS --retry 3 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+                "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$CONSOLE_AUDIENCE" | jq -r .value)"
+              echo "::add-mask::$token"
+              code="$(curl -sS -o "$answer" -w '%{http_code}' --max-time 30 -X POST \
+                -H "X-Auth-Token: $token" -H 'content-type: application/json' -d "$2" \
+                "$CONSOLE/run/$1" || true)"
+              if [ "$code" = 409 ] && [ "$(jq -r '.error // ""' "$answer" 2>/dev/null)" = retry ]; then
+                sleep 2
+                continue
+              fi
+              return 0
+            done
+          }
+          report() { # report <state> <reason> [version] [url]
+            ask result "$(jq -nc --arg s "$1" --arg r "$2" --arg v "${3:-}" --arg u "${4:-}" \
+              '{state: $s, reason: $r} + (if $v != "" then {version: ($v | tonumber)} else {} end) + (if $u != "" then {url: $u} else {} end)')"
+            [ "$code" = 200 ] || echo "::warning::The console did not record the result. It answered $code."
+          }
+          stop() { # stop <state> <reason> <message>
+            report "$1" "$2"
+            echo "::error::$3"
+            exit 1
+          }
+
+          cd "$RUNNER_TEMP/site"
+          [ -f txco-web/txco-web.json ] || stop failed "no build arrived" "The build job handed over no Web ABI directory."
+          [ -z "$(find . -type l -print -quit)" ] || stop failed "the build holds a link" "The build holds a symbolic link, which is not deployed."
+
+          # A key made here, after the build, in a job that ran none of the
+          # project's code. It lives for this one upload.
+          jkt="$(txco auth init --name deploy --thumbprint | tail -n 1)"
+          ask key "$(jq -nc --arg j "$jkt" '{jkt: $j}')"
+          if [ "$code" != 200 ]; then
+            why="$(jq -r '"\(.error): \(.message)"' "$answer" 2>/dev/null || true)"
+            if [ "$(jq -r '.error // ""' "$answer" 2>/dev/null)" = superseded ]; then
+              report refused superseded
+              echo "::error::A later run of this project has started, so this one deploys nothing."
+            else
+              echo "::error::The console gave this run no key. ${why:-It answered $code.}"
+            fi
+            exit 1
+          fi
+          echo "::add-mask::$(jq -r .jwt "$answer")"
+          tenant="$(jq -r .tenant "$answer")"
+          stack="$(jq -r .stack "$answer")"
+          known="$(jq -r '.url // ""' "$answer")"
+          [[ "$tenant" =~ ^site-[a-z0-9-]{3,58}$ && "$stack" =~ ^[a-z][a-z0-9-]{0,40}$ ]] ||
+            stop failed "a bad answer from the console" "The console's answer names no tenant and stack."
+
+          # The manifest is written here. Nothing the build handed over says
+          # which tenant, stack or chassis.
+          printf 'stacks:\n  %s:\n    abi: txco-web\ntargets:\n  cloud:\n    chassis: %s\n    mock: deny\n' "$stack" "$CHASSIS" > txco.yaml
+
+          jq -r .jwt "$answer" | txco cloud enroll --id-token-file - --tenant "$tenant" --profile deploy --chassis "$CHASSIS" > /dev/null
+          rm -f "$answer"
+
+          out="$RUNNER_TEMP/apply.json"
+          apply() {
+            set +e
+            txco apply --target cloud --profile deploy --tenant "$tenant" --yes --json > "$out"
+            set -e
+            result="$(jq -c '(if type == "array" then . else [.] end) | map(select(.stack == $s)) | first // {}' --arg s "$stack" "$out" 2>/dev/null || echo '{}')"
+          }
+          apply
+          if [ "$(jq -r '.refused // false' <<< "$result")" = true ] && [ "$(jq -r '.reason // ""' <<< "$result")" = stack_moved ]; then
+            # Something else activated while this run was uploading. If this
+            # is still the newest run, it is the one that should be live.
+            ask newest '{}'
+            if [ "$code" = 200 ] && [ "$(jq -r '.newest // false' "$answer")" = true ]; then
+              echo "The stack moved during the upload, and this is still the newest run: trying once more."
+              apply
+            else
+              stop refused superseded "A later run of this project deployed first, so this one deploys nothing."
+            fi
+          fi
+
+          version="$(jq -r '.version // ""' <<< "$result")"
+          url="$(jq -r '.url // ""' <<< "$result")"
+          [ -n "$url" ] || url="$known"
+          if [ "$(jq -r '.refused // false' <<< "$result")" = true ]; then
+            stop refused "$(jq -r '.reason // "refused"' <<< "$result")" "The chassis refused this deploy. Nothing was replaced."
+          fi
+          if [ "$(jq -r '(.activated // false) or (.unchanged // false)' <<< "$result")" != true ]; then
+            stop failed "$(jq -r '.reason // "txco apply failed"' <<< "$result")" "The deploy failed. The version that was live is still live."
+          fi
+
+          # Live means the site serves this build, not that the upload ended.
+          if [ -n "$url" ] && [ -f txco-web/public/index.html ]; then
+            want="$(sha256sum txco-web/public/index.html | awk '{ print $1 }')"
+            seen=0
+            for try in $(seq 1 40); do
+              got="$(curl -sS --max-time 20 "$url" | sha256sum | awk '{ print $1 }' || true)"
+              if [ "$got" = "$want" ]; then
+                seen=$((seen + 1))
+                [ "$seen" -lt 3 ] || break
+                sleep 1
+                continue
+              fi
+              seen=0
+              sleep 3
+            done
+            [ "$seen" -ge 3 ] || stop failed "the site does not serve this build" "Version $version is active, and $url is not serving it."
+          fi
+
+          if [ "$(jq -r '.unchanged // false' <<< "$result")" = true ]; then
+            report active unchanged "" "$url"
+            echo "Nothing changed: the site already serves this build${url:+ at $url}."
+          else
+            report active "" "$version" "$url"
+            echo "Deployed version $version${url:+ at $url}."
+          fi
+          {
+            echo "### Deployed to Thanks, Computer"
+            echo
+            [ -z "$url" ] || echo "$url"
+          } >> "$GITHUB_STEP_SUMMARY"
