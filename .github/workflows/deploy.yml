@@ -69,15 +69,21 @@ jobs:
       id-token: write
     steps:
       - name: Tell the console this run has started
+        env:
+          # What the commit is called, for the console's pages. It is text the
+          # repository chose, so it reaches the script as a value and is never
+          # part of it. A run started by hand has none.
+          MESSAGE: ${{ github.event.head_commit.message }}
         run: |
           set -euo pipefail
           answer="$RUNNER_TEMP/answer.json"
+          body="$(jq -cn --arg m "${MESSAGE%%$'\n'*}" '{message: $m[0:200]}')"
           for try in 1 2 3; do
             token="$(curl -fsS --retry 3 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
               "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$CONSOLE_AUDIENCE" | jq -r .value)"
             echo "::add-mask::$token"
             code="$(curl -sS -o "$answer" -w '%{http_code}' --max-time 30 -X POST \
-              -H "X-Auth-Token: $token" -H 'content-type: application/json' -d '{}' \
+              -H "X-Auth-Token: $token" -H 'content-type: application/json' --data-binary "$body" \
               "$CONSOLE/run/announce" || true)"
             if [ "$code" = 409 ] && [ "$(jq -r '.error // ""' "$answer" 2>/dev/null)" = retry ]; then
               sleep 2
