@@ -172,9 +172,9 @@ directory, `txco-web/` by default. One package per framework writes it:
 | React Router 7 and 8, framework mode | `@txco/react-router` | `react-router build`, with `ssr: false` |
 | Plain Vite 6 to 8 (React, Vue, Solid, Preact, vanilla) | `@txco/vite-plugin` | `vite build` |
 
-Each package's README says how to set it up. The site must be static after
-the build: no chassis runs a framework's server code, and the `build` job
-refuses a build that has a server entry.
+Each package's README says how to set it up. The pages are built as files:
+no chassis runs a framework's own server, and the `build` job refuses a build
+that has a server entry. What the server did is written as operations (below).
 
 ### A backend
 
