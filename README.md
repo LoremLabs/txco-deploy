@@ -175,3 +175,20 @@ directory, `txco-web/` by default. One package per framework writes it:
 Each package's README says how to set it up. The site must be static after
 the build: no chassis runs a framework's server code, and the `build` job
 refuses a build that has a server entry.
+
+### A backend
+
+A repository with an `OPS/` directory is an ordinary workspace. Its stacks are
+deployed with the site, and the build is laid over `OPS/web/`, as `txco apply`
+does it anywhere: an endpoint, a form's POST or a redirect is an operation
+there.
+
+A nano-op, a `.js` or `.ts` file beside an operation that says
+`EXEC "op://name"`, is compiled in the `build` job and travels as wasm. The
+`deploy` job compiles nothing, because it holds the key: it keeps only the
+build and `OPS/` from what the build handed over, and drops every nano-op's
+source before `txco` reads the tree.
+
+`OPS/_sys` and `OPS/_attach`, which `txco dev` writes on your machine, are not
+deployed. A `txco.yaml` in the repository is for your machine too: the deploy
+writes its own.
