@@ -125,3 +125,36 @@ It does not cover everything:
 `result` (what `txco apply --json` printed, as an array), `deployed`,
 `unchanged` and `refused` (stack names, space-separated), and `url` (the
 address that was checked).
+
+## The deploy workflow, with no stored secret
+
+`.github/workflows/deploy.yml` is a workflow for other repositories to call.
+It deploys a Web ABI build through the console at `console.thanks.computer`,
+and the calling repository holds no key:
+
+```yaml
+name: Deploy to Thanks, Computer
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  deploy:
+    uses: LoremLabs/txco-deploy/.github/workflows/deploy.yml@v1
+```
+
+It has three jobs. `announce` and `deploy` can ask GitHub for a token that
+says which repository, branch and workflow they are, and they run none of the
+project's code. `build` runs the project's code and can ask for nothing. The
+deploy key is made in `deploy`, after the build.
+
+The console admits a job only when this file was read at a commit it lists.
+So a change to the file is released by tagging it, adding its commit to
+`OPS/console/_lib/releases.mjs` in `LoremLabs/txco-console`, and pushing the
+console. The file fetches no other code of ours and names each action it uses
+by its commit.
+
+Inputs, all optional: `working-directory`, `build`, `output` (`txco-web`),
+`node-version`.
