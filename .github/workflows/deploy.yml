@@ -1,5 +1,6 @@
-# Deploys a Web ABI build to Thanks, Computer, from the repository that calls
-# this workflow. No secret is stored anywhere: each job that needs to be
+# Deploys a site to Thanks, Computer from the repository that calls this
+# workflow: its Web ABI build, and the operations in its OPS/ directory if it
+# has one. No secret is stored anywhere: each job that needs to be
 # believed asks GitHub for a token that says which repository, branch and
 # workflow it is, and the console checks it.
 #
@@ -9,6 +10,10 @@
 #   announce   can ask for a token    runs no project code
 #   build      cannot                 runs the project's code
 #   deploy     can                    runs no project code
+#
+# Nano-ops, the operations written in JavaScript, are compiled in build. The
+# compiler follows an import to any file on its machine, so it is never run
+# in deploy, beside the key.
 #
 # This file fetches no code of ours when it runs, and names every action by
 # its commit. The console admits a job only when this file was read at a
@@ -136,15 +141,50 @@ jobs:
           echo "$TXCO_SHA256  $file" | sha256sum -c -
           tar -xzf "$file" txco && rm -f "$file"
           echo "$dir" >> "$GITHUB_PATH"
+      - name: Compile the nano-ops
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          OUTPUT: ${{ inputs.output }}
+        run: |
+          set -euo pipefail
+          # A nano-op is a .js or .ts file beside an operation that names it
+          # (EXEC "op://name"). Each becomes name.wasm, which the deploy job
+          # uploads as it is.
+          for root in OPS "$OUTPUT/ops"; do
+            [ -d "$root" ] || continue
+            while IFS= read -r -d '' src; do
+              dir="$(dirname "$src")"
+              name="$(basename "${src%.*}")"
+              grep -Eqs "op://$name([^A-Za-z0-9_-]|\$)" "$dir"/*.txcl || continue
+              echo "Compiling $src"
+              txco op build "$src" > /dev/null
+            done < <(find "$root" -type f \( -name '*.js' -o -name '*.ts' \) \
+              -not -path '*/FILES/*' -not -path '*/_lib/*' -not -path '*/node_modules/*' -print0)
+          done
       - name: Check the build
         working-directory: ${{ inputs.working-directory }}
         env:
           OUTPUT: ${{ inputs.output }}
         run: txco web check "$OUTPUT"
+      - name: Gather what is deployed
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          OUTPUT: ${{ inputs.output }}
+        run: |
+          set -euo pipefail
+          site="$RUNNER_TEMP/site"
+          rm -rf "$site" && mkdir -p "$site"
+          cp -R "$OUTPUT" "$site/txco-web"
+          if [ -d OPS ]; then
+            cp -R OPS "$site/OPS"
+            # What `txco dev` scaffolds for the machine it runs on.
+            rm -rf "$site/OPS/_sys" "$site/OPS/_attach"
+            echo "Operations: $(find "$site/OPS" -name '*.txcl' | wc -l | tr -d ' ') in $(ls "$site/OPS" | wc -l | tr -d ' ') stack(s)."
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: txco-web
-          path: ${{ inputs.working-directory }}/${{ inputs.output }}
+          path: ${{ runner.temp }}/site
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 1
@@ -180,7 +220,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: txco-web
-          path: ${{ runner.temp }}/site/txco-web
+          path: ${{ runner.temp }}/site
       - name: Install txco
         run: |
           set -euo pipefail
@@ -231,12 +271,21 @@ jobs:
           cd "$RUNNER_TEMP/site"
           [ -f txco-web/txco-web.json ] || stop failed "no build arrived" "The build job handed over no Web ABI directory."
           [ -z "$(find . -type l -print -quit)" ] || stop failed "the build holds a link" "The build holds a symbolic link, which is not deployed."
-          # Only txcl. An operation written in JavaScript is compiled where it
-          # is uploaded, which is here, beside the key: its imports can name
-          # any file on this machine, and the file's text ends up in the
-          # operation. So none is compiled in this job.
-          [ -z "$(find txco-web/ops -type f ! -name '*.txcl' -print -quit 2>/dev/null)" ] ||
-            stop failed "the build's ops hold a file that is not txcl" "The build's ops/ directory holds a file that is not a .txcl operation. An operation written in JavaScript is not deployed by this workflow yet."
+          # Everything that arrived was written in a job that ran the project's
+          # code, so none of it is believed. Only the build and the operations
+          # are kept, and nothing here is compiled: a nano-op arrives as wasm,
+          # and its source is dropped before txco reads the tree, because the
+          # compiler would follow an import to any file on this machine.
+          find . -mindepth 1 -maxdepth 1 ! -name txco-web ! -name OPS -exec rm -rf {} +
+          find . -name .txco -prune -exec rm -rf {} +
+          rm -rf OPS/_sys OPS/_attach
+          for root in OPS txco-web/ops; do
+            [ -d "$root" ] || continue
+            find "$root" -name '*.txcl' -exec dirname {} \; | sort -u | while IFS= read -r dir; do
+              find "$dir" -maxdepth 1 -type f \( -name '*.js' -o -name '*.mjs' -o -name '*.cjs' -o -name '*.ts' -o -name '*.mts' -o -name '*.cts' \) -delete
+            done
+          done
+          export TXCO_JAVY_NO_DOWNLOAD=1
 
           # A key made here, after the build, in a job that ran none of the
           # project's code. It lives for this one upload.
@@ -271,15 +320,19 @@ jobs:
             set +e
             txco apply --target cloud --profile deploy --tenant "$tenant" --yes --json > "$out"
             set -e
-            result="$(jq -c '(if type == "array" then . else [.] end) | map(select(.stack == $s)) | first // {}' --arg s "$stack" "$out" 2>/dev/null || echo '{}')"
+            # One entry for each stack, or {"error": …} when txco stopped before any.
+            all="$(jq -c 'if type == "array" then . elif (type == "object" and has("error")) then [{stack: "", failed: true, reason: .error}] else [.] end' "$out" 2>/dev/null || echo '[]')"
+            result="$(jq -c 'map(select(.stack == $s)) | first // {}' --arg s "$stack" <<< "$all")"
+            moved="$(jq -r 'any(.[]; (.refused // false) and (.reason // "") == "stack_moved")' <<< "$all")"
+            bad="$(jq -c 'map(select((.refused // false) or (.failed // false))) | first // {}' <<< "$all")"
           }
           apply
-          if [ "$(jq -r '.refused // false' <<< "$result")" = true ] && [ "$(jq -r '.reason // ""' <<< "$result")" = stack_moved ]; then
+          if [ "$moved" = true ]; then
             # Something else activated while this run was uploading. If this
             # is still the newest run, it is the one that should be live.
             ask newest '{}'
             if [ "$code" = 200 ] && [ "$(jq -r '.newest // false' "$answer")" = true ]; then
-              echo "The stack moved during the upload, and this is still the newest run: trying once more."
+              echo "A stack moved during the upload, and this is still the newest run: trying once more."
               apply
             else
               stop refused superseded "A later run of this project deployed first, so this one deploys nothing."
@@ -289,12 +342,20 @@ jobs:
           version="$(jq -r '.version // ""' <<< "$result")"
           url="$(jq -r '.url // ""' <<< "$result")"
           [ -n "$url" ] || url="$known"
-          if [ "$(jq -r '.refused // false' <<< "$result")" = true ]; then
-            stop refused "$(jq -r '.reason // "refused"' <<< "$result")" "The chassis refused this deploy. Nothing was replaced."
+          if [ "$bad" != '{}' ]; then
+            which="$(jq -r '.stack // ""' <<< "$bad")"
+            why="$(jq -r '.reason // "txco apply failed"' <<< "$bad")"
+            echo "::error::${which:+Stack $which: }$why"
+            if [ "$(jq -r '.refused // false' <<< "$bad")" = true ]; then
+              stop refused "${which:+$which: }$why" "The chassis refused this deploy."
+            fi
+            stop failed "${which:+$which: }$why" "The deploy failed. A stack that did not deploy still serves the version it had."
           fi
           if [ "$(jq -r '(.activated // false) or (.unchanged // false)' <<< "$result")" != true ]; then
-            stop failed "$(jq -r '.reason // "txco apply failed"' <<< "$result")" "The deploy failed. The version that was live is still live."
+            stop failed "txco apply gave no result for the site" "The deploy failed. The version that was live is still live."
           fi
+          others="$(jq -r 'map(select(.stack != $s and (.activated // false))) | map("\(.stack) v\(.version)") | join(", ")' --arg s "$stack" <<< "$all")"
+          [ -z "$others" ] || echo "Also deployed: $others."
 
           # Live means the site serves this build, not that the upload ended.
           if [ -n "$url" ] && [ -f txco-web/public/index.html ]; then
